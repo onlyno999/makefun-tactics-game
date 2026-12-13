@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ember Banner — a tiny turn-based tactics game</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Georgia,'Times New Roman',serif;background:#17110d;color:#f3e6cf}
+header{padding:14px 20px 6px;display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}
+h1{margin:0;font-size:30px;letter-spacing:2px;color:#ffb347}h1 span{color:#f3e6cf;font-size:15px;letter-spacing:0}
+main{display:flex;gap:16px;padding:10px 20px 20px;flex-wrap:wrap}
+#board{background:#241a12;border:3px solid #8a5a2b;border-radius:10px;box-shadow:0 10px 30px #0009;cursor:pointer}
+aside{width:300px;background:#241a12;border:2px solid #8a5a2b;border-radius:10px;padding:14px}
+button{background:#8a5a2b;color:#fff7e8;border:0;border-radius:7px;padding:9px 14px;font:inherit;cursor:pointer;margin:4px 4px 4px 0}
+button:hover{background:#a96f35}button:disabled{opacity:.45;cursor:default}
+#status{font-size:18px;color:#ffd98a;min-height:44px}
+#info{white-space:pre-line;background:#17110d;border-radius:8px;padding:10px;min-height:118px;font-size:14px;line-height:1.45}
+#log{height:150px;overflow:auto;font-size:13px;line-height:1.5;margin-top:10px;color:#d9c39a}
+.legend{font-size:13px;line-height:1.6;color:#d9c39a}
+</style></head><body>
+<header><h1>🔥 EMBER BANNER <span>hold the ford · rout the Ashen host</span></h1><div id="turn">Turn 1 — your move</div></header>
+<main>
+<canvas id="board" width="720" height="576"></canvas>
+<aside>
+<div id="status">Select a blue unit. Move, then strike — or heal with the cleric.</div>
+<div id="info">Knight ⚔ move 4 · range 1 · HP 26
+Archer 🏹 move 4 · range 2–3 · HP 18
+Mage 🔮 move 3 · range 1–2 · HP 16, splash
+Cleric ✚ move 4 · heals 9 · HP 18</div>
+<button id="end">End turn ⏭</button><button id="wait" disabled>Wait</button><button id="restart">Restart ↺</button>
+<div class="legend">🌲 forest: +2 defence, costs 2 to enter<br>⛰ hill: +1 range for archers, +1 defence<br>🌊 river: impassable except the ford (centre)<br>Win by routing every red unit. Lose if your banner falls — all blue units down.</div>
+<div id="log"></div>
+</aside></main>
+<script>
+const W=10,H=8,T=72,cv=document.getElementById('board'),ctx=cv.getContext('2d');
+const terrain={}; // key "x,y" -> 'forest'|'hill'|'water'
+[[2,1],[2,2],[7,5],[7,6],[4,6],[5,1]].forEach(p=>terrain[p]='forest');
+[[1,4],[8,3]].forEach(p=>terrain[p]='hill');
+for(let y=0;y<H;y++){if(y!==3&&y!==4)terrain['5,'+y]='water';}
+let units,turn,sel,reachable,phase,over;
+function mk(side,kind,x,y,hp,move,rmin,rmax,atk,icon,name){return{side,kind,x,y,hp,max:hp,move,rmin,rmax,atk,icon,name,acted:false,moved:false};}
+function reset(){
+ units=[
+  mk('blue','knight',1,3,26,4,1,1,9,'⚔️','Ser Brann'),
+  mk('blue','archer',0,2,18,4,2,3,7,'🏹','Wren'),
+  mk('blue','mage',0,5,16,3,1,2,8,'🔮','Odile'),
+  mk('blue','cleric',1,4,18,4,1,2,0,'💚','Mother Pell'),
+  mk('red','brute',8,3,24,3,1,1,8,'👹','Ash Brute'),
+  mk('red','brute',8,4,24,3,1,1,8,'👹','Ash Brute'),
+  mk('red','archer',9,2,16,4,2,3,6,'🎯','Ash Archer'),
+  mk('red','mage',9,5,15,3,1,2,7,'🕯️','Ash Hexer'),
+  mk('red','rider',7,0,20,5,1,1,7,'🐺','Wolf Rider'),
+ ];
+ turn=1;sel=null;reachable={};phase='player';over=false;
+ document.getElementById('log').innerHTML='';
+ log('The Ashen host crosses at dawn. Hold the ford!');
+ draw();update();
+}
+const at=(x,y)=>units.find(u=>u.x===x&&u.y===y&&u.hp>0);
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+function reach(u){
+ const seen={[u.x+','+u.y]:0},q=[[u.x,u.y,0]];
+ while(q.length){const[x,y,c]=q.shift();
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy;
+   if(nx<0||ny<0||nx>=W||ny>=H)continue;
+   const t=terrain[nx+','+ny]; if(t==='water')continue;
+   const cost=c+(t==='forest'?2:1); if(cost>u.move)continue;
+   const occ=at(nx,ny); if(occ&&occ.side!==u.side)continue;
+   const k=nx+','+ny; if(seen[k]!==undefined&&seen[k]<=cost)continue;
+   seen[k]=cost;q.push([nx,ny,cost]);}}
+ for(const k of Object.keys(seen)){const[x,y]=k.split(',').map(Number);const o=at(x,y);if(o&&o!==u)delete seen[k];}
+ return seen;
+}
+function rangeOf(u){return u.rmax+(u.kind==='archer'&&terrain[u.x+','+u.y]==='hill'?1:0);}
+function targets(u){
+ return units.filter(v=>v.hp>0&&dist(u,v)>=u.rmin&&dist(u,v)<=rangeOf(u)&&
+   (u.kind==='cleric'?v.side===u.side&&v.hp<v.max:v.side!==u.side));
+}
+function defence(u){const t=terrain[u.x+','+u.y];return t==='forest'?2:t==='hill'?1:0;}
+function strike(a,b){
+ if(a.kind==='cleric'){const h=Math.min(9,b.max-b.hp);b.hp+=h;log(`${a.name} heals ${b.name} for ${h}.`);return;}
+ const dmg=Math.max(1,a.atk-defence(b)+(Math.random()<0.15?3:0));
+ b.hp-=dmg;log(`${a.name} hits ${b.name} for ${dmg}${b.hp<=0?' — down!':` (${b.hp} HP left)`}`);
+ if(a.kind==='mage'){units.filter(v=>v.hp>0&&v.side!==a.side&&v!==b&&dist(v,b)===1)
+   .forEach(v=>{v.hp-=3;log(`  splash burns ${v.name} for 3${v.hp<=0?' — down!':''}`);});}
+}
+function checkEnd(){
+ if(units.every(u=>u.side!=='red'||u.hp<=0)){over=true;setStatus('🏆 Victory! The ford holds and the banner still burns.');}
+ else if(units.every(u=>u.side!=='blue'||u.hp<=0)){over=true;setStatus('💀 Defeat. The ember goes out… Restart and try another line.');}
+ return over;
+}
+function setStatus(s){document.getElementById('status').textContent=s;}
+function log(s){const el=document.getElementById('log');el.innerHTML+=s+'<br>';el.scrollTop=el.scrollHeight;}
+function update(){
+ document.getElementById('turn').textContent=over?'Battle over':`Turn ${turn} — ${phase==='player'?'your move':'enemy moving…'}`;
+ document.getElementById('end').disabled=phase!=='player'||over;
+ document.getElementById('wait').disabled=!sel||over;
+ if(sel){const fc=targets(sel).map(v=>sel.kind==='cleric'
+    ?`✚ ${v.name}: +${Math.min(9,v.max-v.hp)} HP`
+    :`⚔ ${v.name}: ~${Math.max(1,sel.atk-defence(v))} dmg${Math.max(1,sel.atk-defence(v))>=v.hp?' (lethal!)':''}`).join('\n');
+  document.getElementById('info').textContent=
+  `${sel.icon} ${sel.name} (${sel.kind})\nHP ${sel.hp}/${sel.max} · move ${sel.move} · range ${sel.rmin}–${rangeOf(sel)}${sel.atk?' · atk '+sel.atk:' · heals 9'}\nTerrain: ${terrain[sel.x+','+sel.y]||'plain'} (defence +${defence(sel)})\n${sel.moved?'Already moved. ':'Click a lit tile to move. '}${targets(sel).length?'Click a ringed target to '+(sel.kind==='cleric'?'heal.':'attack.'):'No target in range yet.'}${fc?'\nForecast:\n'+fc:''}`;}
+}
+function draw(){
+ ctx.clearRect(0,0,720,576);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+  const t=terrain[x+','+y];
+  ctx.fillStyle=t==='water'?'#2b5d8a':t==='forest'?'#2e5230':t==='hill'?'#7a6238':((x+y)%2?'#c9a86a':'#d8bc82');
+  ctx.fillRect(x*T,y*T,T,T);
+  ctx.strokeStyle='#00000033';ctx.strokeRect(x*T+.5,y*T+.5,T-1,T-1);
+  ctx.font='26px serif';ctx.textAlign='center';
+  if(t==='forest')ctx.fillText('🌲',x*T+36,y*T+34);
+  if(t==='hill')ctx.fillText('⛰️',x*T+36,y*T+34);
+  if(t==='water')ctx.fillText('〰️',x*T+36,y*T+42);
+ }
+ if(sel){ctx.fillStyle='#ffe27a88';
+  for(const k of Object.keys(reachable)){const[x,y]=k.split(',').map(Number);ctx.fillRect(x*T+4,y*T+4,T-8,T-8);}}
+ for(const u of units){if(u.hp<=0)continue;
+  ctx.beginPath();ctx.arc(u.x*T+36,u.y*T+34,27,0,7);
+  ctx.fillStyle=u.side==='blue'?'#2b5ea7':'#a72b2b';ctx.fill();
+  ctx.lineWidth=sel===u?5:3;ctx.strokeStyle=sel===u?'#ffe27a':'#fff3d6';ctx.stroke();
+  if(u.acted){ctx.fillStyle='#00000066';ctx.beginPath();ctx.arc(u.x*T+36,u.y*T+34,27,0,7);ctx.fill();}
+  ctx.font='26px serif';ctx.fillText(u.icon,u.x*T+36,u.y*T+43);
+  ctx.fillStyle='#000a';ctx.fillRect(u.x*T+8,u.y*T+62,56,7);
+  ctx.fillStyle=u.hp>u.max/2?'#7ee787':u.hp>u.max/4?'#ffd98a':'#ff7b72';
+  ctx.fillRect(u.x*T+8,u.y*T+62,56*u.hp/u.max,7);
+ }
+ if(sel)for(const v of targets(sel)){
+  ctx.beginPath();ctx.arc(v.x*T+36,v.y*T+34,32,0,7);
+  ctx.lineWidth=4;ctx.strokeStyle=sel.kind==='cleric'?'#7ee787':'#ff4444';ctx.stroke();}
+}
+cv.onclick=e=>{
+ if(phase!=='player'||over)return;
+ const r=cv.getBoundingClientRect(),x=Math.floor((e.clientX-r.left)/r.width*W),y=Math.floor((e.clientY-r.top)/r.height*H);
+ const clicked=at(x,y);
+ if(sel&&clicked&&targets(sel).includes(clicked)){
+   strike(sel,clicked);sel.acted=true;sel=null;reachable={};
+   if(!checkEnd())setStatus('Struck! Select another unit, or end the turn.');
+   draw();update();return;}
+ if(clicked&&clicked.side==='blue'&&!clicked.acted){
+   sel=clicked;reachable=clicked.moved?{}:reach(clicked);
+   setStatus(`${clicked.name} ready.`);draw();update();return;}
+ if(sel&&!sel.moved&&reachable[x+','+y]!==undefined){
+   sel.x=x;sel.y=y;sel.moved=true;reachable={};
+   setStatus(targets(sel).length?'In range — click a ringed target!':'Moved. Wait, or pick another unit.');
+   draw();update();return;}
+};
+document.getElementById('wait').onclick=()=>{if(sel){sel.acted=true;sel=null;reachable={};draw();update();}};
+document.getElementById('restart').onclick=reset;
+document.getElementById('end').onclick=async()=>{
+ if(phase!=='player'||over)return;phase='enemy';sel=null;reachable={};draw();update();
+ setStatus('The Ashen host moves…');
+ for(const u of units.filter(u=>u.side==='red'&&u.hp>0)){
+   await new Promise(r=>setTimeout(r,420));if(over)break;
+   let tg=targets(u);
+   if(!tg.length){
+     const opts=Object.keys(reach(u)).map(k=>k.split(',').map(Number));
+     let best=null,bestScore=1e9;
+     for(const[x,y]of opts){const ox=u.x,oy=u.y;u.x=x;u.y=y;
+       const canHit=targets(u).length>0;
+       const near=Math.min(...units.filter(v=>v.side==='blue'&&v.hp>0).map(v=>dist(u,v)));
+       const score=near-(canHit?10:0);u.x=ox;u.y=oy;
+       if(score<bestScore){bestScore=score;best=[x,y];}}
+     if(best){u.x=best[0];u.y=best[1];}
+     tg=targets(u);
+   }
+   if(tg.length){tg.sort((a,b)=>a.hp-b.hp);strike(u,tg[0]);}
+   draw();if(checkEnd())break;
+ }
+ if(!over){turn++;units.forEach(u=>{u.acted=false;u.moved=false;});phase='player';
+   setStatus(`Turn ${turn}. Your move, commander.`);}
+ draw();update();
+};
+reset();
+// Demo states for screenshots: #select shows movement range, #clash mid-battle.
+if(location.hash==='#select'){sel=units[0];reachable=reach(sel);setStatus('Ser Brann ready — lit tiles are in reach.');draw();update();}
+if(location.hash==='#clash'){
+ units[0].x=5;units[0].y=3;units[1].x=3;units[1].y=2;units[2].x=3;units[2].y=5;
+ units[4].x=6;units[4].y=3;units[4].hp=13;units[5].x=6;units[5].y=4;units[5].hp=19;
+ units[7].hp=9;units[0].hp=19;turn=3;
+ log('Ser Brann hits Ash Brute for 9 (13 HP left)');
+ log('Odile splashes the Ash Hexer for 3');
+ sel=units[1];reachable={};setStatus('Wren has a shot — forecast on the right.');
+ draw();update();}
+</script></body></html>
